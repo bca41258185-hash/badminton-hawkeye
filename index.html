@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>羽球鷹眼</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <h1>羽球鷹眼</h1>
+  <div id="statusMsg" class="status">初始化中…</div>
+</header>
+
+<div id="stage" class="stage">
+  <!-- 鏡頭影像來源（隱藏，實際畫面繪到 canvas） -->
+  <video id="video" playsinline muted></video>
+  <!-- 主畫面：背景影像 + 場地線框 + 角點 + 球標示 -->
+  <canvas id="view" class="view"></canvas>
+
+  <!-- 判定資訊疊層 -->
+  <div id="verdict" class="verdict">—</div>
+  <div class="hud">
+    <div id="coord" class="coord">座標：—</div>
+    <div id="dist" class="dist">離邊線：—</div>
+  </div>
+  <canvas id="minimap" class="minimap" width="200" height="90"></canvas>
+</div>
+
+<div class="panel">
+<div class="controls">
+  <button id="btnMode" type="button">使用鏡頭</button>
+  <button id="btnSwitch" type="button">切換鏡頭</button>
+  <button id="btnReset" type="button">重設角點</button>
+  <button id="btnPick" type="button">取色：關</button>
+  <label class="swatch-label">目標色
+    <span id="swatch" class="swatch"></span>
+  </label>
+  <label class="slider-label">閾值 <input id="thresh" type="range" min="20" max="200" value="90"></label>
+  <label class="slider-label">最小面積 <input id="minArea" type="range" min="2" max="400" value="8"></label>
+</div>
+
+<div class="hint" id="hint">
+  提示：關閉「取色」時可拖曳四個角點對齊球場；開啟「取色」後點畫面可取樣目標球色。
+</div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
