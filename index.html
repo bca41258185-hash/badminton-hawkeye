@@ -20,32 +20,42 @@
   <canvas id="view" class="view"></canvas>
 
   <!-- 判定資訊疊層 -->
-  <div id="verdict" class="verdict">—</div>
+  <div class="decision"><div id="verdict" class="verdict">—</div><div id="reason"></div></div>
   <div class="hud">
     <div id="coord" class="coord">座標：—</div>
     <div id="dist" class="dist">離邊線：—</div>
   </div>
-  <canvas id="minimap" class="minimap" width="200" height="90"></canvas>
+  <canvas id="minimap" class="minimap" width="200" height="100"></canvas>
 </div>
 
 <div class="panel">
 <div class="controls">
+  <label>賽制 <select id="match"><option value="singles">單打</option><option value="doubles">雙打</option></select></label>
+  <label>類型 <select id="type"><option value="rally">來回球</option><option value="serve">發球</option></select></label>
+  <label class="serve">發球員半場 <select id="serverHalf"><option value="left">左半場</option><option value="right">右半場</option></select></label>
+  <label class="serve">發球方得分 <input id="serverScore" type="number" min="0" step="1" value="0"></label>
+  <strong class="serve" id="serverCourt"></strong>
+</div>
+<div class="controls">
   <button id="btnMode" type="button">使用鏡頭</button>
   <button id="btnSwitch" type="button">切換鏡頭</button>
   <button id="btnReset" type="button">重設角點</button>
-  <button id="btnPick" type="button">取色：關</button>
-  <label class="swatch-label">目標色
+  <label>偵測 <select id="detection"><option value="white">白色羽球</option><option value="custom">自訂顏色</option></select></label>
+  <label class="slider-label" id="whiteControl">亮度下限 <input id="brightness" type="range" min="120" max="255" value="200"><output id="level"></output></label>
+  <button class="custom" id="btnPick" type="button">取色：關</button>
+  <label class="swatch-label custom">目標色
     <span id="swatch" class="swatch"></span>
   </label>
-  <label class="slider-label">閾值 <input id="thresh" type="range" min="20" max="200" value="90"></label>
+  <label class="slider-label custom">閾值 <input id="thresh" type="range" min="20" max="200" value="90"></label>
   <label class="slider-label">最小面積 <input id="minArea" type="range" min="2" max="400" value="8"></label>
 </div>
 
 <div class="hint" id="hint">
-  提示：關閉「取色」時可拖曳四個角點對齊球場；開啟「取色」後點畫面可取樣目標球色。
+  拖曳藍點對齊雙打外框四角。請固定鏡頭，先讓空場入鏡。選擇「自訂顏色」後可開啟取色，點選畫面取樣。
 </div>
 </div>
 
+<script src="rules.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
