@@ -20,7 +20,7 @@
   <canvas id="view" class="view"></canvas>
 
   <!-- 判定資訊疊層 -->
-  <div class="decision"><div id="verdict" class="verdict">—</div><div id="reason"></div></div>
+  <div class="decision"><small id="landingLabel"></small><div id="verdict" class="verdict">—</div><div id="reason"></div></div>
   <div class="hud">
     <div id="coord" class="coord">座標：—</div>
     <div id="dist" class="dist">離邊線：—</div>
@@ -29,6 +29,33 @@
 </div>
 
 <div class="panel">
+<div class="controls">
+  <button id="challenge">挑戰</button><button id="nextBall">下一球</button>
+  <button id="throwBall">示範發球</button>
+  <span id="askScore" hidden>這球是誰得分？</span>
+  <button id="pointA">A <b id="scoreA">0</b> ＋1</button>
+  <button id="pointB">B <b id="scoreB">0</b> ＋1</button>
+  <strong id="serving">A 發球</strong>
+  <span id="notice" role="status"></span>
+</div>
+<section id="replay" hidden>
+  <canvas id="playback"></canvas>
+  <div class="controls"><strong id="reviewReason"></strong>
+    <button id="prev">上一格</button><button id="play">暫停</button><button id="next">下一格</button>
+    <button id="closeReplay">關閉回放</button>
+  </div>
+</section>
+<div class="controls">
+  <button id="redetect">重新偵測場地</button>
+  <label><input id="automatic" type="checkbox" checked>自動偵測</label>
+  <output id="calibration">待校正</output>
+  <label><input id="fast" type="checkbox" checked>高速模式</label>
+  <label><input id="exposure" type="checkbox" checked>自動曝光補償</label>
+  <span id="fps"></span><span id="slow"></span>
+</div>
+<details id="setup"><summary>擺放建議</summary>
+手機橫向固定在腳架上，置於底線後方或側邊約 0.3–1 公尺高。盡量拍到兩條邊線及一段底線或前發球線，保留更多交點可減少歧義。避免逆光與移動，開啟高幀率，對焦後關閉自動對焦並鎖定曝光。
+</details>
 <div class="controls">
   <label>賽制 <select id="match"><option value="singles">單打</option><option value="doubles">雙打</option></select></label>
   <label>類型 <select id="type"><option value="rally">來回球</option><option value="serve">發球</option></select></label>
@@ -51,11 +78,14 @@
 </div>
 
 <div class="hint" id="hint">
-  拖曳藍點對齊雙打外框四角。請固定鏡頭，先讓空場入鏡。選擇「自訂顏色」後可開啟取色，點選畫面取樣。
+  單鏡頭只在球貼地時可換算場地座標，空中位置不準。拖曳藍點對齊雙打外框四角。請固定鏡頭，先讓空場入鏡。選擇「自訂顏色」後可開啟取色，點選畫面取樣。
 </div>
 </div>
 
 <script src="rules.js"></script>
+<script src="court-detect.js"></script>
+<script src="tracker.js"></script>
+<script src="replay.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

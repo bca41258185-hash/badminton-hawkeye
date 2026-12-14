@@ -3,7 +3,7 @@
 /* ============================================================
    羽球鷹眼 — 純前端、零依賴
    流程：取得畫面(鏡頭或示範) → 縮圖做顏色偵測找球 →
-         反向 homography 換算場地座標 → 判定 IN/OUT → 繪製疊層
+         落地時反向 homography 換算場地座標 → 判定 IN/OUT → 繪製疊層
    ============================================================ */
 
 const COURT_L = 13.4, COURT_W = 6.10, NET_X = 6.70, CENTER_Y = 3.05;
@@ -65,7 +65,8 @@ const STORE_KEY = 'badminton-hawkeye:v1';
 
 const state = {
   mode: 'demo',               // 'demo' | 'camera'
-  corners: defaultCorners(),
+  corners: defaultCorners(), fps:0, autoCourt:{ok:false,confidence:0,manual:false},
+  landing:null, score:{A:0,B:0,server:'A'},
   rules: {match:'singles', type:'rally', serverHalf:'left', serverScore:0},
   reason: null,
   demoShuttle: true,
@@ -110,7 +111,7 @@ let dragging = -1;         // 正在拖曳的角點索引
 function save() {
   try {
     localStorage.setItem(STORE_KEY, JSON.stringify({
-      corners: state.corners, target: state.target,
+      corners: state.corners, manual:state.autoCourt.manual, score:state.score, target: state.target,
       rules: state.rules, detection: state.detection, brightness: state.brightness,
       threshold: state.threshold, minArea: state.minArea
     }));
@@ -122,6 +123,8 @@ function load() {
     if (!raw) return;
     const o = JSON.parse(raw);
     if (Array.isArray(o.corners) && o.corners.length === 4) state.corners = o.corners;
+    if(o.manual) state.autoCourt.manual=true;
+    if(o.score) state.score=o.score;
     updateRules(o.rules || {});
     if (o.detection === 'custom') state.detection = o.detection;
     if (typeof o.brightness === 'number') state.brightness = o.brightness;
@@ -136,6 +139,22 @@ function load() {
    ============================================================ */
 function resize() {
   const rect = view.getBoundingClientRect();
+  const changed=cssW && (cssW!==rect.width||cssH!==rect.height);
+  if(changed){
+    if(state.mode==='camera'){
+      // 保留 contain 黑邊前的相機座標。
+      if(video.videoWidth){
+        const ratio=Math.min(rect.width/video.videoWidth,rect.height/video.videoHeight)/
+          Math.min(cssW/video.videoWidth,cssH/video.videoHeight);
+        const xMap=x=>.5+(x-.5)*cssW*ratio/rect.width;
+        const yMap=y=>.5+(y-.5)*cssH*ratio/rect.height;
+        state.corners=state.corners.map(([x,y])=>[xMap(x),yMap(y)]);
+        detectedLines=detectedLines.map(([x,y,u,v])=>[xMap(x),yMap(y),xMap(u),yMap(v)]);
+      }
+    }
+    trajectory={landing:trajectory.landing&&{...trajectory.landing,y:trajectory.landing.y*rect.height/cssH}};
+    track=null;
+  }
   cssW = rect.width; cssH = rect.height;
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   view.width = Math.round(cssW * dpr);
@@ -155,16 +174,34 @@ function cornersPx() { return [0, 1, 2, 3].map(cornerPx); }
 
 /* ============================================================
    示範模式：以 canvas 程式產生透視球場 + 白色羽球
-   使用與目前角點一致的 homography，讓預設角點正好對齊
+   示範場地獨立於可拖曳的校正框
    ============================================================ */
-function demoCourtXY(tSec) {
-  if (state.demoBall) return state.demoBall;
-  const w = 2 * Math.PI / 8; // 週期 8 秒
-  // x 往返且明顯穿越底線（出界）再回來
-  const x = NET_X + 7.0 * Math.sin(w * tSec);
-  // y 正弦，振幅使其偶爾超出 0..6.10
-  const y = CENTER_Y + 3.2 * Math.sin(w * 0.5 * tSec + 1.0);
-  return [x, y];
+let shot=null,occlusion=false,lastCycle=-1,hideUntil=0;
+function setDemoThrow({x=10,y=2,speed=1}={},fixed=false){
+  nextBall();
+  state.demoBall=[x,y];
+  state.demoShuttle=true;
+  shot={start:performance.now(),duration:fixed?320:1050/Math.max(.3,Math.min(3,speed)),fixed};
+  background=null;
+}
+function demoPosition(h,now){
+  const cycle=Math.floor(now/2400);
+  if(!shot && cycle!==lastCycle){
+    lastCycle=cycle;
+    nextBall();
+    background=Float32Array.from(sample());
+  }
+  const age=shot?now-shot.start:now%2400;
+  const duration=shot?shot.duration:1550;
+  const t=Math.max(0,Math.min(1,age/duration));
+  const [x,y]=state.demoBall||[cycle%2?4:10,cycle%2 ? .18:4.5];
+  const [cx,cy]=applyH(h,x,y);
+  const rebound=shot?.fixed?0:Math.max(0,1-((age-duration-140)/140)**2);
+  const height=Math.min(cy*.79,cssH*.32);
+  const dx=shot?0:(cycle%2?1:-1)*cssW*.36*(1-t);
+  const hidden=occlusion&&((age>duration*.35&&age<duration*.35+200)||(!shot&&now<hideUntil));
+  return {cx:cx+dx,cy:cy-height*(1-t*t+.12*rebound),x,y,hidden,
+    stretch:t<1&&duration<1300?1+t*.85:1};
 }
 
 function polygon(ctx, h, points, color) {
@@ -204,13 +241,13 @@ function drawCourt(ctx,h,miniature) {
   }
 }
 
-function drawDemo(h, tSec) {
+function drawDemo(h, now) {
   vctx.fillStyle = '#0b302b';
   vctx.fillRect(0,0,cssW,cssH);
   polygon(vctx,h,COURT_CORNERS,'#105b47');
   for (const [x,y,u,v] of COURT_SEGMENTS) {
-    const dx = x===u ? .02 : 0, dy = y===v ? .02 : 0;
-    polygon(vctx,h,[[x-dx,y-dy],[u-dx,v-dy],[u+dx,v+dy],[x+dx,y+dy]],'#e1e5e4');
+    const dx = x===u ? Math.max(.02,17/cssW) : 0, dy = y===v ? Math.max(.02,13/cssH) : 0;
+    polygon(vctx,h,[[x-dx,y-dy],[u-dx,v-dy],[u+dx,v+dy],[x+dx,y+dy]],'#d3d9d8');
   }
   vctx.fillStyle = '#fff';
   vctx.fillRect(0,cssH*.21,cssW*.12,cssH*.05);
@@ -224,14 +261,18 @@ function drawDemo(h, tSec) {
   // 示範場景可在首幀取得空場，不需把球的位置傳給偵測器。
   if (!background) background = Float32Array.from(sample());
   if (!state.demoShuttle) return;
-  const [x,y] = demoCourtXY(tSec);
-  const [cx,cy] = applyH(h,x,y);
-  const r = Math.max(Math.max(cssW,cssH)*.014, Math.abs(applyH(h,x+.27,y)[0]-cx));
-  for (const [offset,color] of [[.24,'#839c97'],[0,'#fff']]) {
+  const {cx,cy,x,y,hidden,stretch}=demoPosition(h,now);
+  const r=Math.max(cssW*.012,Math.abs(applyH(h,x+.27,y)[0]-applyH(h,x,y)[0]));
+  for(const [offset,color] of [[.24,'#839c97'],[0,'#fff']]){
     vctx.beginPath();
-    vctx.arc(cx,cy+r*offset,r,0,Math.PI*2);
-    vctx.fillStyle = color;
+    vctx.ellipse(cx,cy+r*offset,r/Math.sqrt(stretch),r*Math.sqrt(stretch),0,0,Math.PI*2);
+    vctx.fillStyle=color;
     vctx.fill();
+  }
+  if(hidden){
+    vctx.fillStyle='#12202c';
+    vctx.fillRect(cx-3*r,cy-4*r,6*r,11*r);
+    vctx.beginPath(); vctx.arc(cx,cy-5*r,1.6*r,0,2*Math.PI);vctx.fill();
   }
 }
 
@@ -260,64 +301,28 @@ function detectBall(now) {
   const w = small.width, h = small.height;
   const d = sample(), t = state.target;
   if (!background) background = Float32Array.from(d);
-  if (track && now-track.time > 250) track = null;
+  if (track && now-track.time > 300) track = null;
   const dt = track ? Math.max(1,now-track.time) : 0;
-  const gate = track ? track.r*2 + .8*dt : Infinity;
   const radius = track ? Math.max(9,track.r*2.5) : 0;
   const mask = new Uint8Array(w*h);
+  const shift=byId('exposure').checked?HawkTracker.median(d)-HawkTracker.median(background):0;
+  const fast=byId('fast').checked && track && Math.hypot(track.vx,track.vy)>.08;
   for (let p=0,i=0;p<mask.length;p++,i+=4) {
     const r=d[i], g=d[i+1], b=d[i+2];
     const near = track && (p%w+.5-track.cx)**2 + (Math.floor(p/w)+.5-track.cy)**2 <= radius**2;
-    const delta = Math.max(Math.abs(r-background[i]),Math.abs(g-background[i+1]),Math.abs(b-background[i+2]));
-    if (!near) {
-      for (let j=i;j<i+3;j++) background[j] += .03*(d[j]-background[j]);
-    }
     if (!near && lineMask[i+3]>32) continue;
     if (state.detection === 'white') {
-      if (delta>24 && (r+g+b)/3>=state.brightness && Math.max(r,g,b)-Math.min(r,g,b)<38) mask[p]=1;
+      if (HawkTracker.foreground(r,g,b,background,i,shift,state.brightness)) mask[p]=1;
     } else if ((r-t.r)**2+(g-t.g)**2+(b-t.b)**2 <= state.threshold**2) mask[p]=1;
   }
 
-  // 連通區域（四方向，迭代堆疊）
-  const seen = new Uint8Array(w * h);
-  const stack = [], steps = [-1,1,-w,w];
-  let best = null;
-  for (let s = 0; s < mask.length; s++) {
-    if (!mask[s] || seen[s]) continue;
-    let count = 0, sx = 0, sy = 0;
-    let minx = w, miny = h, maxx = 0, maxy = 0;
-    stack.length = 0; stack.push(s); seen[s] = 1;
-    while (stack.length) {
-      const p = stack.pop();
-      const px = p % w, py = (p - px) / w;
-      count++; sx += px; sy += py;
-      if (px < minx) minx = px; if (px > maxx) maxx = px;
-      if (py < miny) miny = py; if (py > maxy) maxy = py;
-      // 遮罩可將壓線球切成兩塊。跨過最多三個遮罩像素尋找另一側，
-      // 不把被遮住的像素計入面積、質心或顏色。
-      for (const step of steps) {
-        let q = p + step;
-        for (let gap=0;gap<=3;gap++,q+=step) {
-          if (q<0 || q>=mask.length || (Math.abs(step)===1 && Math.floor(q/w)!==py)) break;
-          if (mask[q]) {
-            if (!seen[q]) { seen[q]=1; stack.push(q); }
-            break;
-          }
-          if (lineMask[q*4+3]<=32) break;
-        }
-      }
+  const {best,blocked}=HawkTracker.components(mask,w,h,lineMask,state.minArea,fast,track,dt);
+  // 缺幀或大塊遮擋時凍結整張背景。
+  if(!blocked && (best||!track)){
+    for(let p=0,i=0;p<w*h;p++,i+=4){
+      if(best&&(p%w-best.cx)**2+(Math.floor(p/w)-best.cy)**2<Math.max(10,best.r*3)**2) continue;
+      for(let j=i;j<i+3;j++) background[j]+=.03*(d[j]-background[j]);
     }
-    if (count < state.minArea) continue;
-    // 近圓度：面積 / 外接框面積，偏好接近圓形的塊
-    const bw = maxx - minx + 1, bh = maxy - miny + 1;
-    const fill = count / (bw * bh);
-    const cx = sx/count+.5, cy = sy/count+.5;
-    const maxArea = Math.max(w,h)**2 * (.002 + .003*cy/h);
-    if (count>maxArea || fill<.42 || Math.max(bw,bh)>2.5*Math.min(bw,bh)) continue;
-    if (track && Math.hypot(cx-track.cx,cy-track.cy)>gate) continue;
-    const predictionError = track ? Math.hypot(cx-track.cx-track.vx*dt,cy-track.cy-track.vy*dt) : 0;
-    const score = Math.sqrt(count)*fill/(1+predictionError/5);
-    if (!best || score>best.score) best = {score,cx,cy,r:Math.sqrt(count/Math.PI)};
   }
   if (best) {
     best.time = now;
@@ -325,19 +330,16 @@ function detectBall(now) {
     best.vy = track ? .5*track.vy+.5*(best.cy-track.cy)/dt : 0;
     track = best;
   }
-  if (!track) return null;
+  if (!best) return null;
   return {x:track.cx*cssW/w,y:track.cy*cssH/h,r:Math.max(track.r*cssW/w,6)};
 }
 
 /* ============================================================
    出界判定 + HUD
    ============================================================ */
-function judge(hinv) {
-  if (!state.ball || !hinv) {
-    state.court = state.verdict = state.reason = null;
-    return;
-  }
-  const [x,y] = applyH(hinv,state.ball.x,state.ball.y);
+function judge(hinv,event) {
+  const [x,y] = applyH(hinv,event.x,event.y);
+  if(!Number.isFinite(x+y)) return;
   state.court = {x,y};
   const {match,type,serverHalf,serverScore} = state.rules;
   const result = type === 'serve'
@@ -345,18 +347,33 @@ function judge(hinv) {
     : HawkRules.judgeRally(state.court,match);
   state.verdict = result.verdict;
   state.reason = result.reason;
-  return result.distToLine;
+  const {x0,x1,y0,y1}=type==='serve'?serveRect():{x0:0,x1:13.4,y0:match==='singles' ? .46:0,y1:match==='singles'?5.64:6.1};
+  const edges=[[x0,y0,x0,y1],[x1,y0,x1,y1],[x0,y0,x1,y0],[x0,y1,x1,y1]];
+  const dist=([a,b,c,d])=>Math.hypot(x-Math.max(a,Math.min(c,x)),y-Math.max(b,Math.min(d,y)));
+  const edge=edges.sort((a,b)=>dist(a)-dist(b))[0];
+  state.landing={...event,...result,court:state.court,edge,distance:dist(edge),corners:state.corners.map(c=>c.slice())};
+  byId('askScore').hidden=false;
+  byId('notice').textContent=event.estimated?'落點為推估，建議挑戰回放':'';
+  trajectory={...trajectory,landing:state.landing};
+  savedClip=HawkReplay.clip(buffer,event.t);
+
 }
 
 function drawOverlay(h, dEdge) {
   if (h) drawCourt(vctx,h,false);
 
+  for(const [x,y,u,v] of detectedLines){
+    vctx.strokeStyle='#18ecff';vctx.lineWidth=1;
+    vctx.beginPath();vctx.moveTo(x*cssW,y*cssH);vctx.lineTo(u*cssW,v*cssH);vctx.stroke();
+  }
+  byId('landingLabel').textContent=state.landing?'落點判定':'';
   // 球圈
   if (state.ball) {
     const col = state.verdict === 'OUT' ? '#e5484d' : (state.verdict === 'IN' ? '#2ec27e' : '#cccccc');
     vctx.beginPath();
+    if(state.ball.estimated) vctx.setLineDash([5,4]);
     vctx.arc(state.ball.x, state.ball.y, state.ball.r + 4, 0, Math.PI * 2);
-    vctx.strokeStyle = col; vctx.lineWidth = 3; vctx.stroke();
+    vctx.strokeStyle = col; vctx.lineWidth = 3; vctx.stroke(); vctx.setLineDash([]);
   }
 
   // 角點（大圓點，觸控目標 ≥44px）
@@ -402,11 +419,52 @@ function drawMiniMap() {
 /* ============================================================
    主迴圈
    ============================================================ */
+let detectedLines=[],lastAttempt=-Infinity,trajectory={},buffer=HawkReplay.create(),savedClip=[];
+let fpsStart=0,frames=0,lastVideo=-1;
+const raw=document.createElement('canvas'), rawCtx=raw.getContext('2d',{willReadFrequently:true});
+function manual(){
+  state.autoCourt={ok:false,manual:true,confidence:0};
+  detectedLines=[];
+  byId('automatic').checked=false;
+  byId('calibration').textContent='手動';
+}
+function redetectCourt(){
+  if(!raw.width||!raw.height) return false;
+  lastAttempt=performance.now();
+  const {width:w,height:h}=raw;
+  const r=HawkCourtDetect.detectCourt(rawCtx.getImageData(0,0,w,h));
+  detectedLines=r.lines.map(l=>[l.x1/w,l.y1/h,l.x2/w,l.y2/h]);
+  const ok=r.ok&&r.confidence>=.6;
+  state.autoCourt={ok,confidence:r.confidence,manual:false};
+  byId('calibration').textContent='自動偵測：信心 '+Math.round(r.confidence*100)+'%'+(ok?'':r.ok?'，請調整視野':'，'+r.reason);
+  if(ok){
+    byId('automatic').checked=true;
+    state.corners=r.corners.map(([x,y])=>[x/w,y/h]);
+    nextBall();save();
+  }
+  return ok;
+}
+function clearResult(){
+  state.landing=state.court=state.verdict=state.reason=null;
+  byId('askScore').hidden=true;
+  byId('notice').textContent='';
+  savedClip=[];
+}
+function nextBall(){
+  clearResult();
+  trajectory={};track=state.ball=null;
+}
+function schedule(){
+  if(state.mode==='camera'&&video.requestVideoFrameCallback){
+    videoCallback=video.requestVideoFrameCallback(frame);
+  }else requestAnimationFrame(frame);
+}
 function frame(now) {
+  if(state.mode==='camera'&&!video.requestVideoFrameCallback){
+    if(video.currentTime===lastVideo) return schedule();
+    lastVideo=video.currentTime;
+  }
   prepareScene();
-  // 1) 畫背景（乾淨場景，先不畫疊層，讓偵測取樣不含線框）
-  const h = computeHomography(COURT_CORNERS, cornersPx());
-
   if (state.mode === 'camera') {
     if (video.readyState >= 2 && video.videoWidth) {
       // 以 contain 方式等比例顯示，避免直式鏡頭畫面被拉伸
@@ -416,28 +474,41 @@ function frame(now) {
       vctx.drawImage(video, (cssW - dw) / 2, (cssH - dh) / 2, dw, dh);
     } else { vctx.fillStyle = '#000'; vctx.fillRect(0, 0, cssW, cssH); }
   } else {
-    if (h) drawDemo(h, now/1000);
-    else { vctx.fillStyle = '#000'; vctx.fillRect(0, 0, cssW, cssH); }
+    drawDemo(computeHomography(COURT_CORNERS,defaultCorners().map(([x,y])=>[x*cssW,y*cssH])),now);
   }
-
-  // 2) 偵測（取樣來源為乾淨背景）
-  state.ball = detectBall(now);
-  state.measured = track?.time === now;
-
-  // 3) 判定（反向 H：畫面→場地）
-  const hinv = computeHomography(cornersPx(), COURT_CORNERS);
-  const dEdge = judge(hinv);
-
-  // 4) 疊層
-  drawOverlay(h, dEdge);
-
+  const w=Math.max(1,Math.round(Math.min(view.width,800*cssW/Math.max(cssW,cssH)))),height=Math.max(1,Math.round(w*cssH/cssW));
+  if(raw.width!==w||raw.height!==height){raw.width=w;raw.height=height;}
+  rawCtx.drawImage(view,0,0,w,height);
+  if(state.mode==='camera'&&byId('automatic').checked&&!state.autoCourt.ok&&now-lastAttempt>=1000){
+    redetectCourt();prepareScene();
+  }
+  const h=computeHomography(COURT_CORNERS,cornersPx());
+  const hinv=computeHomography(cornersPx(), COURT_CORNERS);
+  state.ball=detectBall(now);
+  state.measured=!!state.ball;
+  const prev=trajectory.landing;
+  trajectory=HawkTracker.trackerUpdate(trajectory,state.ball?{t:now,...state.ball}:{t:now,missing:true},cssH*.004);
+  if(!state.ball&&trajectory.prediction) state.ball={...trajectory.prediction,r:8};
+  if(prev&&!trajectory.landing) clearResult();
+  if(hinv&&trajectory.landing&&!state.landing&&(state.mode==='demo'||state.autoCourt.manual||state.autoCourt.ok))
+    judge(hinv,trajectory.landing);
+  record(now);
+  drawOverlay(h,state.landing?.distToLine);
+  frames++;
+  if(now-fpsStart>=750){
+    state.fps=Math.round(frames*1000/(now-fpsStart));
+    frames=0;fpsStart=now;
+    const camera=state.mode==='camera';
+    byId('fps').textContent=state.fps+' fps · '+(camera?video.videoWidth:view.width)+' × '+(camera?video.videoHeight:view.height);
+    byId('slow').textContent=state.fps<60?'幀率偏低，快球可能漏偵測，建議使用高幀率/慢動作相機模式':'';
+  }
   if (!state.ball) {
     elStatus.textContent = (state.mode === 'demo' ? '示範模式' : '鏡頭模式') + '：未偵測到球';
   } else {
-    elStatus.textContent = (state.mode === 'demo' ? '示範模式' : '鏡頭模式') + '：偵測中';
+    elStatus.textContent = (state.mode === 'demo' ? '示範模式' : '鏡頭模式') + (state.ball.estimated?'：推估':'：偵測中');
   }
 
-  requestAnimationFrame(frame);
+  schedule();
 }
 
 /* ============================================================
@@ -451,17 +522,28 @@ async function startCamera() {
     setMode('demo');
     return;
   }
+  const switching=state.mode==='camera'&&video.requestVideoFrameCallback;
   stopStream();
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: state.facing }, width: { ideal: 1280 }, height: { ideal: 720 } },
-      audio: false
-    });
+    for(const ideal of [240,120,60,30]){
+      try{
+        stream=await navigator.mediaDevices.getUserMedia({
+          video:{facingMode:{ideal:state.facing},width:{ideal:1280},height:{ideal:720},frameRate:{ideal}},audio:false
+        });
+        break;
+      }catch(error){if(ideal===30||error.name==='NotAllowedError') throw error;}
+    }
+    const camera=stream.getVideoTracks()[0],max=camera.getCapabilities?.().frameRate?.max;
+    if(max) await camera.applyConstraints({frameRate:{ideal:max}}).catch(()=>{});
     video.srcObject = stream;
     video.setAttribute('playsinline', '');
     video.muted = true;
     await video.play().catch(() => {});
+    if(state.mode==='demo') demoCalibration={corners:state.corners,autoCourt:state.autoCourt};
     state.mode = 'camera';
+    if(!guided){byId('setup').open=true;guided=true;}
+    resetSource();
+    if(switching) schedule();
     btnMode.textContent = '示範模式';
     elStatus.textContent = '鏡頭已啟動';
   } catch (e) {
@@ -470,15 +552,34 @@ async function startCamera() {
   }
 }
 
+let guided=false,videoCallback=null,demoCalibration=null;
+function resetSource(){
+  nextBall();lastAttempt=-Infinity;sceneKey=null;lastVideo=-1;
+  buffer=HawkReplay.create();frames=0;fpsStart=performance.now();
+  detectedLines=[];
+  if(byId('automatic').checked){
+    state.autoCourt={ok:false,confidence:0,manual:false};
+    byId('calibration').textContent=state.mode==='demo'?'示範場地':'自動偵測：信心 0%';
+  }else manual();
+  byId('throwBall').hidden=state.mode==='camera';
+}
 function stopStream() {
+  if(videoCallback!==null){video.cancelVideoFrameCallback(videoCallback);videoCallback=null;}
   if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
   video.srcObject = null;
 }
 
 function setMode(m) {
   if (m === 'camera') { startCamera(); return; }
+  const restart=state.mode==='camera'&&video.requestVideoFrameCallback;
+  if(state.mode==='camera'&&demoCalibration){
+    Object.assign(state,demoCalibration);
+    byId('automatic').checked=!state.autoCourt.manual;
+  }
   state.mode = 'demo';
   stopStream();
+  resetSource();
+  if(restart) schedule();
   btnMode.textContent = '使用鏡頭';
   elStatus.textContent = '示範模式';
 }
@@ -524,6 +625,7 @@ view.addEventListener('pointerdown', (e) => {
   if (state.picking) { pickColorAt(e.clientX, e.clientY); return; }
   const i = nearestCorner(e.clientX, e.clientY);
   if (i >= 0) {
+    manual();nextBall();
     dragging = i;
     view.setPointerCapture(e.pointerId);
     e.preventDefault();
@@ -563,6 +665,7 @@ btnSwitch.addEventListener('click', () => {
   else elStatus.textContent = '鏡頭方向：' + (state.facing === 'environment' ? '後鏡頭' : '前鏡頭') + '（下次啟用鏡頭生效）';
 });
 btnReset.addEventListener('click', () => {
+  manual();nextBall();
   state.corners = defaultCorners();
   save();
 });
@@ -620,14 +723,98 @@ byId('detection').addEventListener('change', e => {
 });
 new ResizeObserver(resize).observe(view);
 
+// 回放獨立使用縮圖，不讀取含疊層的主畫面。
+const thumb=document.createElement('canvas'),thumbCtx=thumb.getContext('2d',{willReadFrequently:true});
+let recorded=-Infinity,review=null,playId=0;
+function record(t){
+  if(t-recorded<33) return;
+  recorded=t;
+  const scale=320/Math.max(raw.width,raw.height);
+  const w=Math.round(raw.width*scale),h=Math.round(raw.height*scale);
+  if(thumb.width!==w||thumb.height!==h){thumb.width=w;thumb.height=h;}
+  thumbCtx.drawImage(raw,0,0,w,h);
+  const f={t,image:thumbCtx.getImageData(0,0,w,h),ball:state.ball&&[state.ball.x/cssW,state.ball.y/cssH],court:state.court};
+  buffer=HawkReplay.push(buffer,f);
+  if(state.landing&&Math.abs(state.landing.t-t)<=500) savedClip.push(f);
+}
+function showFrame(){
+  const {list,index,event}=review,f=list[index],canvas=byId('playback');
+  const {width:w,height:h}=f.image;
+  canvas.width=w;canvas.height=h;
+  const ctx=canvas.getContext('2d');
+  ctx.putImageData(f.image,0,0);
+  const H=computeHomography(COURT_CORNERS,event.corners.map(([x,y])=>[x*w,y*h]));
+  line(ctx,H,event.edge,'#ffdf58',2);
+  const [x,y]=applyH(H,event.court.x,event.court.y);
+  ctx.strokeStyle='#ff5353';ctx.lineWidth=2;
+  ctx.beginPath();ctx.moveTo(x-8,y);ctx.lineTo(x+8,y);ctx.moveTo(x,y-8);ctx.lineTo(x,y+8);ctx.stroke();
+  if(f.ball){
+    ctx.strokeStyle='#59ffff';ctx.lineWidth=1;ctx.beginPath();ctx.arc(f.ball[0]*w,f.ball[1]*h,6,0,Math.PI*2);ctx.stroke();
+  }
+  byId('reviewReason').textContent='挑戰回放 · 0.25 倍速 · '+event.reason+' · 距最近界線 '+(event.distance*100).toFixed(1)+' 公分'+(event.estimated?'（推估）':'');
+}
+function pause(){
+  cancelAnimationFrame(playId);playId=0;byId('play').textContent='播放';
+}
+function play(){
+  const {list}=review;
+  if(review.index===list.length-1) review.index=0;
+  const start=performance.now(),base=list[review.index].t;
+  byId('play').textContent='暫停';
+  showFrame();
+  function tick(t){
+    while(review.index+1<list.length&&list[review.index+1].t<=base+(t-start)/4){
+      review.index++;showFrame();
+    }
+    if(review.index===list.length-1) pause();
+    else playId=requestAnimationFrame(tick);
+  }
+  playId=requestAnimationFrame(tick);
+}
+function challenge(){
+  if(!state.landing||!savedClip.length){
+    byId('notice').textContent='尚無落點事件';return false;
+  }
+  pause();
+  review={list:savedClip,event:state.landing,index:0};
+  byId('replay').hidden=false;
+  play();return true;
+}
+byId('closeReplay').onclick=()=>{pause();review=null;byId('replay').hidden=true;};
+byId('play').onclick=()=>playId?pause():play();
+for(const [id,step] of [['prev',-1],['next',1]]) byId(id).onclick=()=>{
+  pause();review.index=Math.max(0,Math.min(review.list.length-1,review.index+step));showFrame();
+};
+byId('challenge').onclick=challenge;
+byId('nextBall').onclick=nextBall;
+byId('throwBall').onclick=()=>setDemoThrow();
+byId('redetect').onclick=()=>{byId('automatic').checked=true;redetectCourt();};
+byId('automatic').onchange=e=>{
+  if(e.target.checked) redetectCourt();
+  else manual();
+};
+function showScore(){
+  const {A,B,server}=state.score;
+  byId('scoreA').textContent=A;byId('scoreB').textContent=B;
+  byId('serving').textContent=server+' 發球';
+}
+for(const side of ['A','B']) byId('point'+side).onclick=()=>{
+  state.score.server=side;state.score[side]++;
+  showScore();
+  setRules({serverHalf:side==='A'?'left':'right',serverScore:state.score[side]});
+  byId('askScore').hidden=true;
+};
+
 window.__hawkeye = {
-  setRules,
+  setRules,redetectCourt,challenge,nextBall,setDemoThrow,
+  setDemoOcclusion(on){occlusion=!!on;hideUntil=performance.now()+200;},
   setDemoShuttle(on) { state.demoShuttle = !!on; },
   getState() {
     return {
+      fps:state.fps,autoCourt:{...state.autoCourt},landing:state.landing?structuredClone(state.landing):null,score:{...state.score},
       mode: state.mode, measured: state.measured,
       corners: state.corners.map(c => c.slice()),
-      ball: state.ball ? { x: state.ball.x, y: state.ball.y, r: state.ball.r } : null,
+      ball: state.ball ? { x: state.ball.x, y: state.ball.y, r: state.ball.r, estimated:!!state.ball.estimated } : null,
       court: state.court ? { x: state.court.x, y: state.court.y } : null,
       verdict: state.verdict, reason: state.reason, rules: {...state.rules},
       target: Object.assign({}, state.target),
@@ -635,10 +822,10 @@ window.__hawkeye = {
     };
   },
   setCorners(arr) {
-    if (Array.isArray(arr) && arr.length === 4) { state.corners = arr.map(c => c.slice()); save(); }
+    if (Array.isArray(arr) && arr.length === 4) { manual();nextBall();state.corners = arr.map(c => c.slice()); save(); }
   },
   setMode(m) { setMode(m === 'camera' ? 'camera' : 'demo'); },
-  setDemoBall(x, y) { state.demoBall = (x == null) ? null : [x, y]; }
+  setDemoBall(x, y) { if(x==null){nextBall();shot=state.demoBall=null;lastCycle=-1;}else setDemoThrow({x,y},true); }
 };
 
 /* ============================================================
@@ -646,6 +833,8 @@ window.__hawkeye = {
    ============================================================ */
 function init() {
   load();
+  if(state.autoCourt.manual) manual();
+  showScore();
   syncControls();
   resize();
   elThresh.value = state.threshold;
@@ -656,6 +845,6 @@ function init() {
     elStatus.textContent = '偵測不到安全鏡頭環境，已進入示範模式。';
   }
   setMode('demo');
-  requestAnimationFrame(frame);
+  schedule();
 }
 init();
